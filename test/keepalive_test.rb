@@ -252,4 +252,40 @@ class KeepAliveTest < Minitest::Test
       assert_equal 'a [redacted] b', out, f
     end
   end
+
+  # S1 (CoS review of 0.2.2): an idle connection is kept for 15 s, not Net::HTTP's default 2 s.
+  def test_idle_connection_is_reused_after_a_3_second_pause
+    c, server = make
+    assert c.count('a')
+    sleep 3
+    assert c.count('b')
+    assert_equal 1, server.connections, 'the connection was reused after 3 s idle'
+  end
+
+  # S2: dup / clone get their own pool; close on the copy leaves the original's connection alone.
+  def test_dup_and_clone_have_their_own_pool
+    %i[dup clone].each do |how|
+      c, server = make
+      assert c.count('a')
+      copy = c.__send__(how)
+      copy.close
+      assert c.count('b')
+      assert_equal 1, server.connections, "#{how}: close on the copy closed the original's connection"
+      assert copy.count('c')
+      assert_equal 2, server.connections, "#{how}: the copy opened its own connection"
+    end
+  end
+
+  # M1 audit: a client loaded with Marshal, then fork, is fork-safe like a new one.
+  def test_marshal_loaded_client_then_fork_is_fork_safe
+    skip 'fork is not available' unless Process.respond_to?(:fork)
+    c, server = make
+    copy = Marshal.load(Marshal.dump(c))
+    assert copy.count('warm')
+    pid = fork { exit(copy.count('child') ? 0 : 1) }
+    Process.wait(pid)
+    assert_equal 0, $?.exitstatus
+    assert copy.count('parent')
+    assert_equal 2, server.connections, 'parent and child shared a connection'
+  end
 end

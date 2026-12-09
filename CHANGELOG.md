@@ -8,6 +8,9 @@
 - A request that fails after it was written is not retried: the point may already be stored. The
   call returns `false` and is counted failed.
 - A forked child never uses its parent's connections.
+- The kept connections now use `keep_alive_timeout` 15 s (Net::HTTP's own default of 2 s closed them
+  earlier than the README said). `dup` and `clone` get their own empty pool and lock, so `close` on a
+  copy leaves the original's connections alone.
 - Only the first 64 KiB of an answer are looked at; one rule for an error answer in every SDK:
   `status` is `"error"`, or `error` is a non-empty string or `true` (`{"error":0}`, `[]`, `{}` are not).
 - The `%20` and strict percent-encoded forms of the key are redacted too.

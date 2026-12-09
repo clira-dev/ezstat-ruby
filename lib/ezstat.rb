@@ -241,6 +241,16 @@ module EzStat
       @dropped = data[:dropped].to_i
     end
 
+    # dup and clone: the copy gets its own empty pool and its own locks, so close on the copy
+    # never touches the original's connections.
+    def initialize_copy(other)
+      super
+      @point_lock = Mutex.new
+      @point_idle = []
+      @point_pid = Process.pid
+      @stats_lock = Mutex.new
+    end
+
     # @api private: the stat-name tag strip, character for character the server's.
     def self.strip_html_tags(text)
       open = text.index('<')
@@ -345,6 +355,8 @@ module EzStat
         http = Net::HTTP.new(uri.hostname, uri.port)
         http.use_ssl = uri.scheme == 'https'
         http.max_retries = 0 if http.respond_to?(:max_retries=)
+        # Net::HTTP's own default is 2 s: it would close an idle kept connection before POINT_IDLE.
+        http.keep_alive_timeout = POINT_IDLE if http.respond_to?(:keep_alive_timeout=)
         apply_point_timeouts(http, timeout)
         http.start
       else
