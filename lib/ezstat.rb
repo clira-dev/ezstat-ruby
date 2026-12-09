@@ -6,7 +6,7 @@ require 'time'
 require 'uri'
 
 module EzStat
-  VERSION = '0.2.0'.freeze
+  VERSION = '0.2.2'.freeze
 
   # Serialises the reset a client does when it finds itself in a forked child.
   FORK_LOCK = Mutex.new
@@ -65,6 +65,10 @@ module EzStat
     CONNECT_RETRY_WAIT = 1.0
     MAX_RETRY_AFTER = 300
     KEEPALIVE_IDLE = 30
+    # Single points (batching off) reuse connections: an idle one is closed after POINT_IDLE
+    # seconds, before a server's own idle limit; at most POINT_MAX_IDLE idle ones are kept.
+    POINT_IDLE = 15
+    POINT_MAX_IDLE = 8
     # The background sender ends when nothing has been queued for this long: a client that
     # is built per call must not leave a thread behind. The next point starts it again.
     SENDER_IDLE_EXIT = 30
@@ -94,10 +98,16 @@ module EzStat
     # @param batch [Boolean] Send points in batches from a background thread (default: false)
     # @param logger [#warn, nil] Receives one line per failed batch or refused point (default: none)
     # @param base_url [String] Where points are sent (default: the EzStat API)
-    def initialize(api_key, timeout: 5, batch: false, logger: nil, base_url: DEFAULT_BASE_URL)
+    # @param keepalive [Boolean] Without batching, reuse connections (default: true); false opens
+    #   a new connection for every point, as 0.2.1 did
+    def initialize(api_key, timeout: 5, batch: false, logger: nil, base_url: DEFAULT_BASE_URL, keepalive: true)
       @api_key = api_key
       @timeout = timeout
       @base_url = base_url
+      @keepalive = keepalive ? true : false
+      @point_lock = Mutex.new
+      @point_idle = []
+      @point_pid = Process.pid
       @batch = batch ? true : false
       @logger = logger
       @stats_lock = Mutex.new
@@ -176,10 +186,12 @@ module EzStat
       nil
     end
 
-    # Send the points still waiting, then stop (batching only). After `timeout` seconds no new
+    # Close the idle connections kept for single points (the client still works afterwards), and
+    # with batching on send the points still waiting, then stop. After `timeout` seconds no new
     # request is started; a request under way may finish, and what is still waiting is counted
     # failed. Points recorded after close are refused. Safe to call more than once.
     def close
+      close_point_connections
       return nil unless @batch
 
       ensure_owner
@@ -217,15 +229,26 @@ module EzStat
     # the locks, the sender thread, the open connection or the points still waiting.
     def marshal_dump
       { api_key: @api_key, timeout: @timeout, base_url: @base_url, logger: @logger,
-        sent: @sent, failed: @failed, dropped: @dropped }
+        keepalive: @keepalive, sent: @sent, failed: @failed, dropped: @dropped }
     end
 
     def marshal_load(data)
       initialize(data[:api_key], timeout: data[:timeout], batch: false,
-                 logger: data[:logger], base_url: data[:base_url])
+                 logger: data[:logger], base_url: data[:base_url],
+                 keepalive: data.fetch(:keepalive, true))
       @sent = data[:sent].to_i
       @failed = data[:failed].to_i
       @dropped = data[:dropped].to_i
+    end
+
+    # dup and clone: the copy gets its own empty pool and its own locks, so close on the copy
+    # never touches the original's connections.
+    def initialize_copy(other)
+      super
+      @point_lock = Mutex.new
+      @point_idle = []
+      @point_pid = Process.pid
+      @stats_lock = Mutex.new
     end
 
     # @api private: the stat-name tag strip, character for character the server's.
@@ -248,16 +271,182 @@ module EzStat
 
     private
 
+    # One point: a POST with the key and the point in the form-encoded body, never in the URL
+    # (the StatHat-compatible /ez form that the JavaScript SDK uses). An HTTP 200 can still carry
+    # a refusal, {"status":"error","msg":...}, so the body is read; the reason goes to the
+    # logger (key redacted) and the call returns false.
     def send(stat, count: nil, value: nil)
-      params = { ezkey: @api_key, stat: stat }
-      params[:count] = count if count
-      params[:value] = value if value
+      form = { 'ezkey' => @api_key.to_s, 'stat' => stat.to_s }
+      form['count'] = count.to_s unless count.nil?
+      form['value'] = value.to_s unless value.nil?
 
-      uri = URI(@base_url)
-      uri.query = URI.encode_www_form(params)
+      uri = URI(single_url)
+      request = Net::HTTP::Post.new(uri.request_uri)
+      request['Accept'] = 'application/json'
+      request['User-Agent'] = USER_AGENT
+      request.set_form_data(form)
 
-      response = Net::HTTP.get_response(uri)
-      response.is_a?(Net::HTTPSuccess)
+      response = @keepalive ? perform_kept(uri, request) : perform_once(uri, request)
+      body = answer_body(response)
+      code = response.code.to_i
+      unless code >= 200 && code < 300
+        log("ezstat: point not sent: HTTP #{code}#{answer_message(body)}")
+        return false
+      end
+      if error_body?(body) || error_field?(body)
+        log("ezstat: point not stored: HTTP #{code} with an error answer#{answer_message(body)}")
+        return false
+      end
+      true
+    rescue StandardError
+      false
+    end
+
+    # keepalive: false: a new connection for this point only.
+    def perform_once(uri, request)
+      # The timeout is normalised as on the batch path: 0, a negative number or a non-number
+      # means no request timeout (nil), never a Net::HTTP error that would drop the point.
+      timeout = request_timeout
+      Net::HTTP.start(uri.hostname, uri.port, use_ssl: uri.scheme == 'https',
+                                              open_timeout: timeout, read_timeout: timeout) do |http|
+        http.request(request)
+      end
+    end
+
+    # The default: a connection from this client's idle ones, or a new one. It goes back to the
+    # idle ones after the answer was read, unless the server said it will close it. A request
+    # that fails once it was written (the connection lost, a timeout) is NOT sent again on another
+    # connection: the server may already have stored the point and a retry could count it twice.
+    # A connection that the server closed while idle (or that was idle for POINT_IDLE seconds)
+    # is found before anything is written and replaced, which is not a retry.
+    def perform_kept(uri, request)
+      http = take_point_connection(uri)
+      begin
+        response = http.request(request)
+      rescue StandardError
+        finish_point_connection(http)
+        raise
+      end
+      if wants_close?(response)
+        finish_point_connection(http)
+      else
+        give_point_connection(http, uri)
+      end
+      response
+    end
+
+    def take_point_connection(uri)
+      origin = [uri.scheme, uri.hostname, uri.port]
+      timeout = request_timeout
+      http = nil
+      @point_lock.synchronize do
+        reset_point_pool_after_fork
+        while (entry = @point_idle.pop)
+          candidate, entry_origin, used = entry
+          if entry_origin == origin && candidate.started? && monotonic - used <= POINT_IDLE &&
+             !server_closed?(candidate)
+            http = candidate
+            break
+          end
+          finish_point_connection(candidate)
+        end
+      end
+      if http.nil?
+        http = Net::HTTP.new(uri.hostname, uri.port)
+        http.use_ssl = uri.scheme == 'https'
+        http.max_retries = 0 if http.respond_to?(:max_retries=)
+        # Net::HTTP's own default is 2 s: it would close an idle kept connection before POINT_IDLE.
+        http.keep_alive_timeout = POINT_IDLE if http.respond_to?(:keep_alive_timeout=)
+        apply_point_timeouts(http, timeout)
+        http.start
+      else
+        apply_point_timeouts(http, timeout)
+      end
+      http
+    end
+
+    def apply_point_timeouts(http, timeout)
+      http.open_timeout = timeout
+      http.read_timeout = timeout
+      http.write_timeout = timeout if http.respond_to?(:write_timeout=)
+      socket = http.instance_variable_get(:@socket)
+      socket.read_timeout = timeout if socket.respond_to?(:read_timeout=)
+      socket.write_timeout = timeout if socket.respond_to?(:write_timeout=)
+    rescue StandardError
+      nil
+    end
+
+    def give_point_connection(http, uri)
+      keep = false
+      @point_lock.synchronize do
+        reset_point_pool_after_fork
+        if @point_idle.size < POINT_MAX_IDLE
+          @point_idle << [http, [uri.scheme, uri.hostname, uri.port], monotonic]
+          keep = true
+        end
+      end
+      finish_point_connection(http) unless keep
+    end
+
+    def finish_point_connection(http)
+      http.finish if http && http.started?
+    rescue StandardError
+      nil
+    end
+
+    # A forked child must not use, or close, the connections of its parent: it drops them.
+    def reset_point_pool_after_fork
+      return if @point_pid == Process.pid
+
+      @point_pid = Process.pid
+      @point_idle = []
+    end
+
+    def close_point_connections
+      idle = @point_lock.synchronize do
+        reset_point_pool_after_fork
+        taken = @point_idle
+        @point_idle = []
+        taken
+      end
+      idle.each { |entry| finish_point_connection(entry[0]) }
+      nil
+    rescue StandardError
+      nil
+    end
+
+    # Only the first 64 KiB of an answer are looked at, as in every SDK.
+    def answer_body(response)
+      response.body.to_s.byteslice(0, 65_536).to_s
+    rescue StandardError
+      ''
+    end
+
+    # The per-point endpoint. The default base URL is the batch endpoint (.../api/ez); a point
+    # goes to .../ez, as in the JavaScript SDK; a trailing slash on it is ignored. Any other base
+    # URL is used as given.
+    def single_url
+      @base_url.to_s.sub(%r{/api/ez/*\z}, '/ez')
+    end
+
+    # " (msg)" from an {"msg": ...} or {"error": ...} answer, with the key redacted and then cut
+    # to 200 characters (in that order, so a key at the cut is never shown in part); "" if none.
+    def answer_message(body)
+      data = JSON.parse(body.to_s)
+      return '' unless data.is_a?(Hash)
+
+      text = data['msg'] || data['error']
+      text.nil? ? '' : " (#{redact(text.to_s)[0, 200]})"
+    rescue StandardError
+      ''
+    end
+
+    # An "error" that is a non-empty string or true in a JSON answer: the /api/v1 error shape. Other
+    # values (0, false, null, "", [], {}) are not an error; the same rule in every SDK.
+    def error_field?(body)
+      data = JSON.parse(body.to_s)
+      error = data.is_a?(Hash) ? data['error'] : nil
+      error == true || (error.is_a?(String) && !error.empty?)
     rescue StandardError
       false
     end
@@ -874,7 +1063,9 @@ module EzStat
       key = @api_key.to_s
       return out if key.empty?
 
-      forms = [key, URI.encode_www_form_component(key)]
+      www = URI.encode_www_form_component(key)
+      strict = key.b.gsub(/[^A-Za-z0-9\-._~]/n) { |c| format('%%%02X', c.ord) }.force_encoding(key.encoding)
+      forms = [key, www, www.gsub('+', '%20'), strict]
       begin
         forms << JSON.generate(key)[1..-2]
       rescue StandardError

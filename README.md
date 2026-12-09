@@ -101,22 +101,43 @@ Good to know:
   flush, so the points it records are refused: create the client first, or call `close`
   yourself in the hook.
 - A client can be marshalled; the copy starts empty and sends one point per request.
-- The per-point path (batching off) does not use `timeout`: it waits as long as Net::HTTP
-  does by default.
+- The per-point path (batching off) uses `timeout` as the open and read timeout of each
+  request; a timeout of 0 or less means no request timeout, as with batching.
 - A process started with `fork`, such as a web server worker, starts with an empty queue and
   its own counts: it sends only the points it records itself.
 
+## Connections
+
+Without batching, each client keeps up to 8 idle connections to the API and reuses them, so a
+program that records many points does not pay for a new TCP and TLS connection each time. An idle
+connection is closed after 15 seconds, before a server's own idle limit, and a connection the
+server has closed is never picked. `client.close` closes the idle ones; the client still works
+afterwards. Pass `keepalive: false` for a new connection per point. Proxies come from the
+environment (`http_proxy`, `NO_PROXY`), as Net::HTTP reads them.
+
+If a reused connection breaks after the request was written, the point may already be stored, so
+it is not sent again: the call returns `false` and is counted in `stats[:failed]`. A child process
+made with `fork` opens its own connections and never uses its parent's.
+
+## Endpoint
+
+The default base URL is the batch endpoint `https://api.ezstat.dev/api/ez` (a trailing slash is
+ignored). Without batching a point is posted to `https://api.ezstat.dev/ez`. Any other base URL is
+used as given for both; one that only routes `/api/ez` needs a base URL that does not end in it.
+
 ## API
 
-### `EzStat::Client.new(api_key, timeout: 5, batch: false, logger: nil, base_url: EzStat::Client::DEFAULT_BASE_URL)`
+### `EzStat::Client.new(api_key, timeout: 5, batch: false, logger: nil, base_url: EzStat::Client::DEFAULT_BASE_URL, keepalive: true)`
 
 Create a new EzStat client.
 
 - `api_key` (String): Your EzStat API key
-- `timeout` (Integer, optional): Request timeout in seconds, used with batching on. Defaults
-  to 5. A timeout of 0 or less means no request timeout and a 5 second budget for `flush` and
-  `close`.
+- `timeout` (Integer, optional): Request timeout in seconds, for each request with batching
+  on or off. Defaults to 5. A timeout of 0 or less means no request timeout and a 5 second
+  budget for `flush` and `close`.
 - `batch` (Boolean, optional): Send points in batches (see above). Defaults to `false`.
+- `keepalive` (Boolean, optional): Without batching, reuse connections (see "Connections").
+  Defaults to `true`; `false` opens a new connection for every point, as 0.2.1 did.
 - `logger` (optional): With batching on, receives one line through `warn` for each batch or
   point that could not be sent. Defaults to none.
 - `base_url` (String, optional): Where points are sent, for example a test server. Defaults to
