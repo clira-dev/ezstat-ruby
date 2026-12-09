@@ -101,8 +101,8 @@ Good to know:
   flush, so the points it records are refused: create the client first, or call `close`
   yourself in the hook.
 - A client can be marshalled; the copy starts empty and sends one point per request.
-- The per-point path (batching off) does not use `timeout`: it waits as long as Net::HTTP
-  does by default.
+- The per-point path (batching off) uses `timeout` as the open and read timeout of each
+  request; a timeout of 0 or less means no request timeout, as with batching.
 - A process started with `fork`, such as a web server worker, starts with an empty queue and
   its own counts: it sends only the points it records itself.
 
@@ -113,9 +113,9 @@ Good to know:
 Create a new EzStat client.
 
 - `api_key` (String): Your EzStat API key
-- `timeout` (Integer, optional): Request timeout in seconds, used with batching on. Defaults
-  to 5. A timeout of 0 or less means no request timeout and a 5 second budget for `flush` and
-  `close`.
+- `timeout` (Integer, optional): Request timeout in seconds, for each request with batching
+  on or off. Defaults to 5. A timeout of 0 or less means no request timeout and a 5 second
+  budget for `flush` and `close`.
 - `batch` (Boolean, optional): Send points in batches (see above). Defaults to `false`.
 - `logger` (optional): With batching on, receives one line through `warn` for each batch or
   point that could not be sent. Defaults to none.

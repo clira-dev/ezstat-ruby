@@ -120,6 +120,51 @@ class PostHardeningTest < Minitest::Test
   def test_version
     assert_equal '0.2.1', EzStat::VERSION
   end
+
+  # 0.2.1 passed the raw timeout to Net::HTTP: 0 sent the POST and still returned false,
+  # a negative number sent nothing. 0, negative, nil and a non-number mean no request timeout.
+  def test_timeout_zero_negative_nil_and_junk_do_not_fail_the_send
+    [0, -1, 0.0, nil, 'abc', Float::NAN].each do |timeout|
+      server = MockServer.new(200, '{"status":"ok"}')
+      @servers << server
+      c = EzStat::Client.new(KEY, timeout: timeout, base_url: "http://127.0.0.1:#{server.port}/api/ez")
+      assert c.count('signups'), "timeout=#{timeout.inspect}: the call returned false"
+      assert_equal 1, server.seen.size, "timeout=#{timeout.inspect}"
+      assert_equal 'POST', server.seen.first[:method]
+      assert_equal({ sent: 1, failed: 0, dropped: 0 }, c.stats.slice(:sent, :failed, :dropped))
+    end
+  end
+
+  def test_positive_timeout_still_applies_to_the_send
+    c = EzStat::Client.new(KEY, timeout: 0.3, base_url: 'http://127.0.0.1:1/api/ez')
+    refute c.count('signups')
+    silent = TCPServer.new('127.0.0.1', 0) # accepts the connection, never answers
+    begin
+      c = EzStat::Client.new(KEY, timeout: 0.3, base_url: "http://127.0.0.1:#{silent.addr[1]}/api/ez")
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      refute c.count('signups')
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 3
+    ensure
+      silent.close
+    end
+  end
+
+  # The key is redacted before the message is cut to 200 characters, so a key that straddles
+  # the cut is never shown in part.
+  def test_key_at_the_200_character_cut_is_not_shown_in_part
+    [180, 188, 192, 196, 199, 200].each do |pad|
+      io = StringIO.new
+      msg = ('x' * pad) + KEY + ' tail'
+      c, = client(200, %({"status":"error","msg":"#{msg}"}), logger: Logger.new(io))
+      refute c.count('signups')
+      (4..KEY.length).each do |n|
+        KEY.each_char.each_cons(n).map(&:join).uniq.each do |piece|
+          refute_includes io.string, piece, "pad=#{pad}: part of the key (#{n} chars) was logged"
+        end
+      end
+      assert_includes io.string, 'xxxx'
+    end
+  end
 end
 
 # A server that answers every request with a redirect to another local port.

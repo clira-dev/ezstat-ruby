@@ -263,8 +263,11 @@ module EzStat
       request['User-Agent'] = USER_AGENT
       request.set_form_data(form)
 
+      # The timeout is normalised as on the batch path: 0, a negative number or a non-number
+      # means no request timeout (nil), never a Net::HTTP error that would drop the point.
+      timeout = request_timeout
       response = Net::HTTP.start(uri.hostname, uri.port, use_ssl: uri.scheme == 'https',
-                                                         open_timeout: @timeout, read_timeout: @timeout) do |http|
+                                                         open_timeout: timeout, read_timeout: timeout) do |http|
         http.request(request)
       end
       code = response.code.to_i
@@ -287,13 +290,14 @@ module EzStat
       @base_url.to_s.sub(%r{/api/ez\z}, '/ez')
     end
 
-    # " (msg)" from an {"msg": ...} or {"error": ...} answer, cut to 200 characters; "" if none.
+    # " (msg)" from an {"msg": ...} or {"error": ...} answer, with the key redacted and then cut
+    # to 200 characters (in that order, so a key at the cut is never shown in part); "" if none.
     def answer_message(body)
       data = JSON.parse(body.to_s)
       return '' unless data.is_a?(Hash)
 
       text = data['msg'] || data['error']
-      text.nil? ? '' : " (#{text.to_s[0, 200]})"
+      text.nil? ? '' : " (#{redact(text.to_s)[0, 200]})"
     rescue StandardError
       ''
     end
