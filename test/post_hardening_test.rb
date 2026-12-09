@@ -121,3 +121,74 @@ class PostHardeningTest < Minitest::Test
     assert_equal '0.2.1', EzStat::VERSION
   end
 end
+
+# A server that answers every request with a redirect to another local port.
+class RedirectServer
+  attr_reader :port, :seen
+
+  def initialize(code, location)
+    @code = code
+    @location = location
+    @seen = []
+    @server = TCPServer.new('127.0.0.1', 0)
+    @port = @server.addr[1]
+    @thread = Thread.new { serve }
+  end
+
+  def stop
+    @thread.kill
+    @server.close
+  end
+
+  private
+
+  def serve
+    loop do
+      sock = @server.accept
+      request_line = sock.gets.to_s
+      headers = {}
+      while (line = sock.gets) && line != "\r\n"
+        name, value = line.split(':', 2)
+        headers[name.downcase] = value.to_s.strip
+      end
+      body = sock.read(headers['content-length'].to_i).to_s
+      method, target, = request_line.split(' ')
+      @seen << { method: method, target: target, body: body }
+      sock.write("HTTP/1.1 #{@code} Redirect\r\nLocation: #{@location}\r\n" \
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n")
+      sock.close
+    end
+  rescue IOError, Errno::EBADF
+    nil
+  end
+end
+
+class RedirectTest < Minitest::Test
+  KEY = 'SECRETKEY-abc123'.freeze
+
+  def setup
+    @servers = []
+  end
+
+  def teardown
+    @servers.each(&:stop)
+  end
+
+  # /ez answers 301, 302, 307 or 308 pointing at another local port. The key-bearing body must
+  # never reach the redirect target, and the call must return failure.
+  def test_redirects_are_not_followed_and_are_failures
+    [301, 302, 307, 308].each do |code|
+      target = MockServer.new(200, '{"status":"ok"}')
+      source = RedirectServer.new(code, "http://127.0.0.1:#{target.port}/ez")
+      @servers << target << source
+      client = EzStat::Client.new(KEY, timeout: 3, base_url: "http://127.0.0.1:#{source.port}/api/ez")
+      result = client.count('signups')
+      assert_equal 1, source.seen.length, "#{code}: the point was sent to /ez once"
+      assert_equal 'POST', source.seen.first[:method], "#{code}: method"
+      assert_empty target.seen, "#{code}: nothing was sent to the redirect target"
+      refute result, "#{code}: a redirect is a failure"
+      assert_equal 1, client.stats[:failed], "#{code}: failed counted"
+      assert_equal 0, client.stats[:sent], "#{code}: sent not counted"
+    end
+  end
+end
