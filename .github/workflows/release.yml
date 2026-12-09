@@ -1,31 +1,51 @@
 name: release
 
+# Tag-triggered release with OIDC trusted publishing. No registry tokens are stored anywhere.
+# Push a tag like v0.2.1 that matches the package version and this workflow tests and publishes it.
 on:
   push:
     tags:
-      - "v*"
+      - "v*.*.*"
+
+# Nothing by default; the job below asks for the two permissions it needs.
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   rubygems:
     name: Publish to RubyGems.org
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: release
+      url: https://rubygems.org/gems/ezstat
     permissions:
-      contents: write
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Tag must point at a commit on main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
-          ruby-version: ruby
-      - name: Check that the tag matches the gem version
+          ruby-version: "3.4"
+      - name: Tag must match the gem version
         run: |
           v=$(ruby -e 'print Gem::Specification.load("ezstat.gemspec").version')
           test "v$v" = "$GITHUB_REF_NAME"
-      - name: Install the release tools
-        run: bundle install
-      - uses: rubygems/release-gem@2654a0fe0dc39725c07fe84d7fe863a084f2424e # v1.5.0
-        with:
-          owner: "257891"
-          attestations: "false"
+      - name: Check (the repo has no test suite yet, so build the gem and load the library)
+        run: |
+          gem build ezstat.gemspec
+          ruby -Ilib -e 'require "ezstat"; puts "require ok"'
+      - name: Get a short-lived RubyGems token over OIDC (trusted publishing)
+        uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+      - name: Push the gem
+        run: gem push ezstat-*.gem
