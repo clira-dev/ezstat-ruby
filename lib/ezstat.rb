@@ -6,7 +6,7 @@ require 'time'
 require 'uri'
 
 module EzStat
-  VERSION = '0.2.0'.freeze
+  VERSION = '0.2.1'.freeze
 
   # Serialises the reset a client does when it finds itself in a forked child.
   FORK_LOCK = Mutex.new
@@ -248,16 +248,60 @@ module EzStat
 
     private
 
+    # One point: a POST with the key and the point in the form-encoded body, never in the URL
+    # (the StatHat-compatible /ez form that the JavaScript SDK uses). An HTTP 200 can still carry
+    # a refusal, {"status":"error","msg":...}, so the body is read; the reason goes to the
+    # logger (key redacted) and the call returns false.
     def send(stat, count: nil, value: nil)
-      params = { ezkey: @api_key, stat: stat }
-      params[:count] = count if count
-      params[:value] = value if value
+      form = { 'ezkey' => @api_key.to_s, 'stat' => stat.to_s }
+      form['count'] = count.to_s unless count.nil?
+      form['value'] = value.to_s unless value.nil?
 
-      uri = URI(@base_url)
-      uri.query = URI.encode_www_form(params)
+      uri = URI(single_url)
+      request = Net::HTTP::Post.new(uri.request_uri)
+      request['Accept'] = 'application/json'
+      request['User-Agent'] = USER_AGENT
+      request.set_form_data(form)
 
-      response = Net::HTTP.get_response(uri)
-      response.is_a?(Net::HTTPSuccess)
+      response = Net::HTTP.start(uri.hostname, uri.port, use_ssl: uri.scheme == 'https',
+                                                         open_timeout: @timeout, read_timeout: @timeout) do |http|
+        http.request(request)
+      end
+      code = response.code.to_i
+      unless code >= 200 && code < 300
+        log("ezstat: point not sent: HTTP #{code}#{answer_message(response.body)}")
+        return false
+      end
+      if error_body?(response.body) || error_field?(response.body)
+        log("ezstat: point not stored: HTTP #{code} with an error answer#{answer_message(response.body)}")
+        return false
+      end
+      true
+    rescue StandardError
+      false
+    end
+
+    # The per-point endpoint. The default base URL is the batch endpoint (.../api/ez); a point
+    # goes to .../ez, as in the JavaScript SDK. Any other base URL is used as given.
+    def single_url
+      @base_url.to_s.sub(%r{/api/ez\z}, '/ez')
+    end
+
+    # " (msg)" from an {"msg": ...} or {"error": ...} answer, cut to 200 characters; "" if none.
+    def answer_message(body)
+      data = JSON.parse(body.to_s)
+      return '' unless data.is_a?(Hash)
+
+      text = data['msg'] || data['error']
+      text.nil? ? '' : " (#{text.to_s[0, 200]})"
+    rescue StandardError
+      ''
+    end
+
+    # A non-empty "error" in a JSON answer: the /api/v1 error shape.
+    def error_field?(body)
+      data = JSON.parse(body.to_s)
+      data.is_a?(Hash) && !(data['error'].nil? || data['error'] == false || data['error'] == '')
     rescue StandardError
       false
     end
