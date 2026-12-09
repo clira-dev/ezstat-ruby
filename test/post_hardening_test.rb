@@ -118,7 +118,7 @@ class PostHardeningTest < Minitest::Test
   end
 
   def test_version
-    assert_equal '0.2.1', EzStat::VERSION
+    assert_equal '0.2.2', EzStat::VERSION
   end
 
   # 0.2.1 passed the raw timeout to Net::HTTP: 0 sent the POST and still returned false,
