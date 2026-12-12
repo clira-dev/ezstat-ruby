@@ -104,8 +104,8 @@ class Jitter041Test < Minitest::Test
   end
 
   def test_version_defaults_and_constants
-    assert_equal '0.4.1', EzStat::VERSION
-    assert_equal 'ezstat-ruby/0.4.1', EzStat::Client::USER_AGENT
+    assert_equal '0.4.2', EzStat::VERSION
+    assert_equal 'ezstat-ruby/0.4.2', EzStat::Client::USER_AGENT
     assert_equal 0.2, EzStat::Client::FLUSH_JITTER
     assert_equal 0.5, EzStat::Client::MAX_FLUSH_JITTER
     assert_equal 0.2, EzStat::Client.new(KEY).instance_variable_get(:@flush_jitter)

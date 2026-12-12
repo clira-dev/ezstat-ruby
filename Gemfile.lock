@@ -1,7 +1,7 @@
 PATH
   remote: .
   specs:
-    ezstat (0.4.1)
+    ezstat (0.4.2)
 
 GEM
   remote: https://rubygems.org/
@@ -17,7 +17,7 @@ DEPENDENCIES
   rake
 
 CHECKSUMS
-  ezstat (0.4.1)
+  ezstat (0.4.2)
   rake (13.3.1)
 
 BUNDLED WITH

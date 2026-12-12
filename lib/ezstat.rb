@@ -7,7 +7,7 @@ require 'time'
 require 'uri'
 
 module EzStat
-  VERSION = '0.4.1'.freeze
+  VERSION = '0.4.2'.freeze
 
   # Serialises the reset a client does when it finds itself in a forked child.
   FORK_LOCK = Mutex.new

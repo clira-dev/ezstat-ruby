@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.4.1 (unreleased)
+## 0.4.2
+
+- Test wording cleanup.
+
+## 0.4.1
 
 - Flush jitter: a timed flush now waits the flush interval actually in use (10 s by default) times
   a factor drawn uniformly from 0.8 to 1.2, drawn again for every flush (not once per process; a

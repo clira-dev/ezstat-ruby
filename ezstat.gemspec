@@ -1,6 +1,6 @@
 Gem::Specification.new do |spec|
   spec.name          = 'ezstat'
-  spec.version       = '0.4.1'
+  spec.version       = '0.4.2'
   spec.authors       = ['SOLO Labs']
   spec.email         = ['hello@ezstat.dev']
 

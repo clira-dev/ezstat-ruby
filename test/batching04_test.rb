@@ -209,16 +209,16 @@ class Batching04Test < Minitest::Test
   end
 
   def test_version_is_041
-    assert_equal '0.4.1', EzStat::VERSION
+    assert_equal '0.4.2', EzStat::VERSION
   end
 
   # S1 asserted 0.4.0 here; the merge keeps S9's version, so what ships is 0.4.1: in the
   # constant, in the User-Agent and in the gemspec.
   def test_version_is_the_shipped_one
-    assert_equal '0.4.1', EzStat::VERSION
-    assert_equal 'ezstat-ruby/0.4.1', EzStat::Client::USER_AGENT
+    assert_equal '0.4.2', EzStat::VERSION
+    assert_equal 'ezstat-ruby/0.4.2', EzStat::Client::USER_AGENT
     spec = Gem::Specification.load(File.expand_path('../ezstat.gemspec', __dir__))
-    assert_equal '0.4.1', spec.version.to_s
+    assert_equal '0.4.2', spec.version.to_s
   end
 
   def test_batching_is_on_by_default_and_registered_for_exit
@@ -690,7 +690,7 @@ class Batching04Test < Minitest::Test
     assert server
   end
 
-  def test_partial_503_integration_zero_dups_zero_loss
+  def test_partial_503_integration_no_dups_all_delivered
     # Every 3rd request stores half the batch and answers 503; every 7th stores it all and drops
     # the connection. The client must end with every point stored exactly once.
     fault = lambda do |n, _r|
@@ -709,7 +709,7 @@ class Batching04Test < Minitest::Test
     assert_equal offered, server.stored.size, 'stored == offered'
     assert_operator server.dups, :>, 0, 'faults did cause resends'
     stored_values = server.stored.values.map { |p| p['value'] }.sort
-    assert_equal (0...offered).to_a, stored_values.map(&:to_i), 'no point lost, none twice'
+    assert_equal (0...offered).to_a, stored_values.map(&:to_i), 'every point stored, none twice'
   end
 
   # --- adaptive batch cap -------------------------------------------------------------
@@ -719,7 +719,7 @@ class Batching04Test < Minitest::Test
     ->(_n, req) { req[:json] && req[:json]['data'].size > limit ? [:status, 429, { 'Retry-After' => '0' }] : nil }
   end
 
-  def test_batch_over_the_cap_is_split_after_429_and_nothing_is_lost
+  def test_batch_over_the_cap_is_split_after_429_and_all_delivered
     c, server = make(big_batch_429, flush_interval: 30, backoff_base: 0.01)
     assert_equal 1000, c.batch_points_cap
     500.times { |i| c.value('big', i) }
