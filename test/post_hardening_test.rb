@@ -62,7 +62,7 @@ class PostHardeningTest < Minitest::Test
   def client(status, body, **opts)
     server = MockServer.new(status, body)
     @servers << server
-    [EzStat::Client.new(KEY, timeout: 3, base_url: "http://127.0.0.1:#{server.port}/api/ez", **opts), server]
+    [EzStat::Client.new(KEY, batch: false, timeout: 3, base_url: "http://127.0.0.1:#{server.port}/api/ez", **opts), server]
   end
 
   def test_count_is_post_with_key_in_body_not_url
@@ -118,7 +118,7 @@ class PostHardeningTest < Minitest::Test
   end
 
   def test_version
-    assert_equal '0.2.2', EzStat::VERSION
+    assert_equal '0.4.1', EzStat::VERSION
   end
 
   # 0.2.1 passed the raw timeout to Net::HTTP: 0 sent the POST and still returned false,
@@ -127,7 +127,7 @@ class PostHardeningTest < Minitest::Test
     [0, -1, 0.0, nil, 'abc', Float::NAN].each do |timeout|
       server = MockServer.new(200, '{"status":"ok"}')
       @servers << server
-      c = EzStat::Client.new(KEY, timeout: timeout, base_url: "http://127.0.0.1:#{server.port}/api/ez")
+      c = EzStat::Client.new(KEY, batch: false, timeout: timeout, base_url: "http://127.0.0.1:#{server.port}/api/ez")
       assert c.count('signups'), "timeout=#{timeout.inspect}: the call returned false"
       assert_equal 1, server.seen.size, "timeout=#{timeout.inspect}"
       assert_equal 'POST', server.seen.first[:method]
@@ -136,11 +136,11 @@ class PostHardeningTest < Minitest::Test
   end
 
   def test_positive_timeout_still_applies_to_the_send
-    c = EzStat::Client.new(KEY, timeout: 0.3, base_url: 'http://127.0.0.1:1/api/ez')
+    c = EzStat::Client.new(KEY, batch: false, timeout: 0.3, base_url: 'http://127.0.0.1:1/api/ez')
     refute c.count('signups')
     silent = TCPServer.new('127.0.0.1', 0) # accepts the connection, never answers
     begin
-      c = EzStat::Client.new(KEY, timeout: 0.3, base_url: "http://127.0.0.1:#{silent.addr[1]}/api/ez")
+      c = EzStat::Client.new(KEY, batch: false, timeout: 0.3, base_url: "http://127.0.0.1:#{silent.addr[1]}/api/ez")
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       refute c.count('signups')
       assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 3
@@ -226,7 +226,7 @@ class RedirectTest < Minitest::Test
       target = MockServer.new(200, '{"status":"ok"}')
       source = RedirectServer.new(code, "http://127.0.0.1:#{target.port}/ez")
       @servers << target << source
-      client = EzStat::Client.new(KEY, timeout: 3, base_url: "http://127.0.0.1:#{source.port}/api/ez")
+      client = EzStat::Client.new(KEY, batch: false, timeout: 3, base_url: "http://127.0.0.1:#{source.port}/api/ez")
       result = client.count('signups')
       assert_equal 1, source.seen.length, "#{code}: the point was sent to /ez once"
       assert_equal 'POST', source.seen.first[:method], "#{code}: method"

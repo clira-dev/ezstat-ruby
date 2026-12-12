@@ -100,7 +100,7 @@ class KeepAliveTest < Minitest::Test
     server = KeepAliveServer.new(behaviour)
     @servers << server
     opts[:timeout] = 3 unless opts.key?(:timeout)
-    client = EzStat::Client.new(KEY, base_url: "http://127.0.0.1:#{server.port}/api/ez", **opts)
+    client = EzStat::Client.new(KEY, batch: false, base_url: "http://127.0.0.1:#{server.port}/api/ez", **opts)
     @clients << client
     [client, server]
   end
@@ -210,7 +210,7 @@ class KeepAliveTest < Minitest::Test
 
   # S1/S2/S4/S5
   def test_single_url_ignores_a_trailing_slash
-    c = EzStat::Client.new(KEY)
+    c = EzStat::Client.new(KEY, batch: false, batch: false)
     {
       'https://api.ezstat.dev/api/ez' => 'https://api.ezstat.dev/ez',
       'https://api.ezstat.dev/api/ez/' => 'https://api.ezstat.dev/ez',
@@ -225,7 +225,7 @@ class KeepAliveTest < Minitest::Test
   end
 
   def test_one_error_answer_rule
-    c = EzStat::Client.new(KEY)
+    c = EzStat::Client.new(KEY, batch: false, batch: false)
     refused = ['{"status":"error"}', '{"error":"x"}', '{"error":"0"}', '{"error":true}']
     fine = ['{"status":"ok"}', '{"error":0}', '{"error":[]}', '{}', '{"error":false}', '{"error":""}',
             '{"error":null}', '{"Status":"error"}', '{"Error":"x"}', '[]', 'null', 'ok', '', '{"status":"error"']
@@ -243,7 +243,7 @@ class KeepAliveTest < Minitest::Test
 
   def test_redact_covers_percent_20_and_strict_forms
     key = "k &=+/%\u00e9~*'x"
-    c = EzStat::Client.new(key)
+    c = EzStat::Client.new(key, batch: false, batch: false)
     www = URI.encode_www_form_component(key)
     # raw, form encoding (+), %20 form, strict percent form (every byte outside A-Za-z0-9-._~)
     forms = [key, www, www.gsub('+', '%20'), 'k%20%26%3D%2B%2F%25%C3%A9~%2A%27x']

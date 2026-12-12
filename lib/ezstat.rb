@@ -2,11 +2,12 @@
 
 require 'json'
 require 'net/http'
+require 'securerandom'
 require 'time'
 require 'uri'
 
 module EzStat
-  VERSION = '0.2.2'.freeze
+  VERSION = '0.4.1'.freeze
 
   # Serialises the reset a client does when it finds itself in a forked child.
   FORK_LOCK = Mutex.new
@@ -18,6 +19,56 @@ module EzStat
   @exit_hook = false
 
   class << self
+    # The ikey of point `index` of a batch: the sender's 16-character prefix, the batch
+    # sequence in base 36, "-", the index. 1 to 32 characters of [A-Za-z0-9_-], as the server
+    # requires. The same batch always carries the same ikeys.
+    def batch_ikey(prefix, seq, index)
+      "#{prefix}#{seq.to_s(36)}-#{index}"
+    end
+
+    # The wait in seconds before retry number `tries` (1 = the first retry): exponential,
+    # capped at 30 s, with jitter between half and all of the step. `r` is in [0, 1).
+    def backoff_seconds(tries, r = rand, base = Client::BACKOFF_BASE)
+      step = [Client::BACKOFF_MAX, base * (2**[tries.to_i, 1].max)].min
+      step / 2.0 + r * step / 2.0
+    end
+
+    # The flush_jitter option as used: a finite real number clamped to 0..0.5; anything else
+    # (nil, true, a String, NaN, an infinity) is the default, 0.2.
+    def flush_jitter_option(value)
+      return Client::FLUSH_JITTER unless value.is_a?(Numeric) && value.real?
+
+      v = value.to_f
+      return Client::FLUSH_JITTER unless v.finite?
+
+      [[v, 0.0].max, Client::MAX_FLUSH_JITTER].min
+    end
+
+    # The wait in seconds of one timed flush: `interval` times a factor drawn uniformly from
+    # [1 - jitter, 1 + jitter] with `r` (in [0, 1); values outside are clamped). A jitter of 0
+    # gives the interval itself. Size-triggered flushes never wait for this.
+    def flush_wait(interval = Client::FLUSH_INTERVAL, jitter = Client::FLUSH_JITTER, r = rand)
+      j = flush_jitter_option(jitter)
+      return interval if j.zero?
+
+      r = r.is_a?(Numeric) && r.real? ? r.to_f : 0.5
+      r = 0.5 unless r.finite?
+      r = [[r, 0.0].max, 1.0].min
+      interval * (1 + j * (2 * r - 1))
+    end
+
+    # A proc bytes -> zstd frame at level 3, or nil when the zstd-ruby gem is not installed.
+    def zstd_compressor
+      return @zstd if defined?(@zstd)
+
+      @zstd = begin
+        require 'zstd-ruby'
+        ->(data) { Zstd.compress(data, level: Client::ZSTD_LEVEL) }
+      rescue LoadError, StandardError
+        nil
+      end
+    end
+
     # @api private
     def register_batch_client(client)
       @registry_lock.synchronize do
@@ -56,13 +107,41 @@ module EzStat
     DEFAULT_BASE_URL = 'https://api.ezstat.dev/api/ez'.freeze
     USER_AGENT = "ezstat-ruby/#{VERSION}".freeze
 
-    # Batching (see README, "Batching (optional)").
-    MAX_BATCH_POINTS = 100
-    MAX_BATCH_BYTES = 7168
-    FLUSH_INTERVAL = 1.0
+    # Batching (see README, "Batching (on by default)").
+    MAX_BATCH_POINTS = 1_000
+    # After a 429 with Retry-After for a batch of more than REDUCED_BATCH_POINTS points, the client
+    # sends batches of at most this many points for the rest of its life.
+    REDUCED_BATCH_POINTS = 100
+    # The server takes 1000 points or 1,000,000 bytes per request; a batch holds at most 1000
+    # points and at most 64 KiB of JSON, so it stays below both.
+    MAX_BATCH_BYTES = 64 * 1024
+    # Seconds a waiting point is given before its batch is sent: the default, what `fast: true`
+    # uses, and the most any client may ask for (a longer one is clamped to it).
+    FLUSH_INTERVAL = 10.0
+    FAST_FLUSH_INTERVAL = 1.0
+    MAX_FLUSH_INTERVAL = 30.0
+    # A timed flush waits the interval actually in use times a factor drawn from [1 - j, 1 + j],
+    # j = flush_jitter (default 0.2: 8 s to 12 s at the default interval, 0.8 s to 1.2 s in fast
+    # mode), drawn again for every flush, so clients started together do not flush in lockstep.
+    # 0 turns it off; at most MAX_FLUSH_JITTER. The jittered wait is not clamped to
+    # MAX_FLUSH_INTERVAL: a 30 s interval may wait up to 36 s.
+    FLUSH_JITTER = 0.2
+    MAX_FLUSH_JITTER = 0.5
     MAX_BUFFER_POINTS = 10_000
-    MAX_TRIES = 3
-    CONNECT_RETRY_WAIT = 1.0
+    # Tries per batch, the first included. Retries back off exponentially with jitter.
+    MAX_TRIES = 5
+    BACKOFF_BASE = 0.5
+    BACKOFF_MAX = 30.0
+    CONNECT_RETRY_WAIT = 1.0 # kept for compatibility; retries use the backoff now
+    # A batch of this many points or more is zstd-compressed (level 3); smaller ones never are.
+    COMPRESS_MIN_POINTS = 10
+    ZSTD_LEVEL = 3
+    # A compressed body larger than this goes uncompressed (the server's compressed-body cap).
+    MAX_COMPRESSED_BYTES = 256 * 1024
+    # What one point's ikey adds at most: ,"ikey":"<16 + up to 11 + 1 + up to 3>" and "}".
+    IKEY_ITEM_BYTES = 42
+    # What the batch token adds to the body at most: ,"batch":"<32 hex>:<up to 16 digits>","data":[.
+    TOKEN_BYTES = 69
     MAX_RETRY_AFTER = 300
     KEEPALIVE_IDLE = 30
     # Single points (batching off) reuse connections: an idle one is closed after POINT_IDLE
@@ -77,6 +156,9 @@ module EzStat
     MAX_STAT_NAME_LENGTH = 128
 
     BATCH_SUFFIX = ']}'.freeze
+    # Tells "flush_interval: was not given" from "it was given as nil": an explicit option wins
+    # over fast mode, even when it is not a usable number (and then means the default).
+    NOT_GIVEN = Object.new.freeze
     # The whitespace the server's trim removes from both ends of a stat name (String#strip
     # differs: it removes "\0" and keeps U+00A0), so a name is judged as the server judges it.
     TRIM_RE = /\A[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+|[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+\z/
@@ -89,19 +171,42 @@ module EzStat
         .select { |name| Errno.const_defined?(name) }
         .map { |name| Errno.const_get(name) }).freeze
 
-    Batch = Struct.new(:body, :n, :entries)
+    # One batch taken from the buffer. It keeps its bytes, token and ikeys (and its tries)
+    # until it is accepted or counted failed, so every try is the same batch to the server.
+    Batch = Struct.new(:body, :n, :entries, :token, :tries, :zbody, :zdone)
 
     # Create a new EzStat client.
     #
     # @param api_key [String] Your EzStat API key
     # @param timeout [Integer] Request timeout in seconds (default: 5)
-    # @param batch [Boolean] Send points in batches from a background thread (default: false)
+    # @param batch [Boolean] Send points in batches from a background thread (default: true);
+    #   false sends each point at once. `batching:`, when given, wins over `batch:`.
+    # @param compress [Boolean] zstd for batches of 10 points or more (needs the zstd-ruby gem)
+    # @param max_tries [Integer] tries per batch, the first included (default 5, at most 20)
+    # @param backoff_base [Float] base of the retry backoff in seconds (default 0.5)
+    # @param on_drop [#call, nil] called as on_drop.call(n, total) when the buffer is full and
+    #   its oldest point is dropped
+    # @param flush_interval [Numeric] seconds a point waits before its batch is sent (default 10);
+    #   more than 30 is clamped to 30, and zero, a negative number or a non-number means 10
+    # @param fast [Boolean] use a 1 second flush interval; an explicit flush_interval: wins
+    # @param flush_jitter [Float] spread of the timed flush (default 0.2): each timed flush waits
+    #   the interval in use times a factor drawn from [1 - flush_jitter, 1 + flush_jitter], again
+    #   for every flush; 0 turns it off, at most 0.5
     # @param logger [#warn, nil] Receives one line per failed batch or refused point (default: none)
     # @param base_url [String] Where points are sent (default: the EzStat API)
     # @param keepalive [Boolean] Without batching, reuse connections (default: true); false opens
     #   a new connection for every point, as 0.2.1 did
-    def initialize(api_key, timeout: 5, batch: false, logger: nil, base_url: DEFAULT_BASE_URL, keepalive: true)
+    def initialize(api_key, timeout: 5, batch: true, logger: nil, base_url: DEFAULT_BASE_URL, keepalive: true,
+                   batching: nil, compress: true, max_tries: MAX_TRIES, backoff_base: BACKOFF_BASE, on_drop: nil,
+                   flush_interval: NOT_GIVEN, fast: false, flush_jitter: FLUSH_JITTER)
+      batch = batching unless batching.nil?
       @api_key = api_key
+      @compress = compress ? true : false
+      @max_tries = [[max_tries.to_i, 1].max, 20].min
+      @backoff_base = backoff_base.to_f >= 0 ? backoff_base.to_f : BACKOFF_BASE
+      @on_drop = on_drop.respond_to?(:call) ? on_drop : nil
+      @flush_interval = flush_interval_seconds(flush_interval, fast)
+      @flush_jitter = EzStat.flush_jitter_option(flush_jitter)
       @timeout = timeout
       @base_url = base_url
       @keepalive = keepalive ? true : false
@@ -156,12 +261,23 @@ module EzStat
     # @api private
     attr_reader :logger
 
+    # The most points the client puts in one batch now: 1,000 until a batch of more than 100
+    # points is refused with 429 and a Retry-After, then 100 for the rest of the client's life.
+    def batch_points_cap
+      @batch_points_cap || MAX_BATCH_POINTS
+    end
+
     # How many points were sent, failed and dropped by this client.
     #
     # @return [Hash] {sent:, failed:, dropped:}
     def stats
       ensure_owner if @batch
       @stats_lock.synchronize { { sent: @sent, failed: @failed, dropped: @dropped } }
+    end
+
+    # Points dropped because the buffer was full (the oldest go first).
+    def dropped
+      stats[:dropped]
     end
 
     # Send the points waiting now and return when they have been tried (batching only).
@@ -178,7 +294,7 @@ module EzStat
       return nil unless acquire_send_lock(deadline)
 
       begin
-        limit = @lock.synchronize { @buffer.size }
+        limit = @lock.synchronize { pending_locked }
         drain(deadline, limit, true)
       ensure
         @send_lock.unlock
@@ -487,7 +603,7 @@ module EzStat
     # --- batching: state ---------------------------------------------------------------
 
     def batch_prefix
-      '{"ezkey":' + JSON.generate(@api_key.to_s) + ',"data":['
+      '{"ezkey":' + JSON.generate(@api_key.to_s)
     rescue StandardError
       raise ArgumentError, 'ezstat: the API key is not valid text'
     end
@@ -509,6 +625,28 @@ module EzStat
       @http_origin = nil
       @last_used = nil
       @rng = Random.new
+      # The wait of the next timed flush, drawn when first needed after the last batch was
+      # taken (so again for every flush). Its source is per process: a forked child draws its
+      # own. Tests may replace @flush_random (anything with #call giving [0, 1)).
+      @next_wait = nil
+      @flush_random = Random.new.method(:rand)
+      # One sender identity per client and process: the batch token is "<sender>:<seq>",
+      # and every point's ikey is derived from it.
+      id = SecureRandom.random_bytes(16)
+      @sender = id.unpack1('H*')
+      @ikey_prefix = [id.byteslice(0, 12)].pack('m0').tr('+/', '-_').delete('=') # 16 characters
+      @batch_seq = 0
+      @carry = nil
+      @compress_on = @compress.nil? ? true : @compress
+      @batch_points_cap ||= MAX_BATCH_POINTS # sticky: kept by a forked child
+    end
+
+    def pending_locked
+      @buffer.size + (@carry ? @carry.n : 0)
+    end
+
+    def item_size(item)
+      item.bytesize + IKEY_ITEM_BYTES
     end
 
     # A forked child must never send the points it inherited from its parent: the parent
@@ -554,6 +692,20 @@ module EzStat
       nil
     end
 
+    # The flush interval in seconds, normalised once. An explicit option wins over fast mode:
+    # more than 30 s is clamped to 30 s, and zero, a negative number or anything that is not a
+    # number means the 10 s default. Without the option, fast mode uses 1 s and the default
+    # otherwise. This is the interval a timed flush waits; the jitter spread is applied to it
+    # afterwards (see flush_wait_locked), so the wait itself may exceed MAX_FLUSH_INTERVAL.
+    def flush_interval_seconds(value, fast)
+      return fast ? FAST_FLUSH_INTERVAL : FLUSH_INTERVAL if value.equal?(NOT_GIVEN)
+
+      seconds = value.is_a?(Numeric) && !value.is_a?(Complex) ? value.to_f : nil
+      return FLUSH_INTERVAL if seconds.nil? || seconds.nan? || seconds <= 0
+
+      [seconds, MAX_FLUSH_INTERVAL].min
+    end
+
     # Takes the send lock without waiting past `deadline`: flush() must not hang behind the
     # background sender's retry wait.
     def acquire_send_lock(deadline)
@@ -580,7 +732,7 @@ module EzStat
         item = encode_item(stat, field, number)
         if item.nil?
           problem = 'stat name is not valid'
-        elsif @prefix.bytesize + item.bytesize + BATCH_SUFFIX.bytesize > MAX_BATCH_BYTES
+        elsif @prefix.bytesize + TOKEN_BYTES + item_size(item) + BATCH_SUFFIX.bytesize > MAX_BATCH_BYTES
           problem = 'point too large'
         end
       end
@@ -591,19 +743,26 @@ module EzStat
         if @closed
           false
         else
-          while @buffer.size >= MAX_BUFFER_POINTS
+          while pending_locked >= MAX_BUFFER_POINTS && !@buffer.empty?
             oldest = @buffer.shift
-            @buffer_bytes -= oldest[1].bytesize
+            @buffer_bytes -= item_size(oldest[1])
             dropped += 1
           end
           @buffer << [monotonic, item]
-          @buffer_bytes += item.bytesize
+          @buffer_bytes += item_size(item)
           start_flusher_locked
           @cond.broadcast if @buffer.size == 1 || ready_locked?
           true
         end
       end
-      add_dropped(dropped) if dropped > 0
+      if dropped > 0
+        add_dropped(dropped)
+        begin
+          @on_drop&.call(dropped, @dropped)
+        rescue StandardError
+          nil # a callback never breaks recording
+        end
+      end
       return refuse('the client is closed') unless queued
 
       true
@@ -655,9 +814,11 @@ module EzStat
       false
     end
 
+    # The point carries the second it was recorded, so a retry stores the same (time, ikey)
+    # and the server's ikey dedupe drops the copy. The ikey and "}" are added when taken.
     def encode_item(stat, field, number)
       digits = number.is_a?(Integer) ? number.to_s : number.to_f.to_s
-      '{"stat":' + JSON.generate(stat) + ',"' + field + '":' + digits + '}'
+      '{"stat":' + JSON.generate(stat) + ',"' + field + '":' + digits + ',"t":' + Time.now.to_i.to_s
     rescue StandardError
       nil
     end
@@ -674,41 +835,59 @@ module EzStat
       @thread = nil
     end
 
-    # True when the waiting points already fill one batch (100 points or 7 KiB of body).
+    # True when the waiting points already fill one batch (1,000 points or 64 KiB of body).
     def ready_locked?
-      n = @buffer.size
-      return true if n >= MAX_BATCH_POINTS
+      return true if @carry
 
-      @prefix.bytesize + @buffer_bytes + (n - 1) + BATCH_SUFFIX.bytesize > MAX_BATCH_BYTES
+      n = @buffer.size
+      return true if n >= batch_points_cap
+
+      @prefix.bytesize + TOKEN_BYTES + @buffer_bytes + (n - 1) + BATCH_SUFFIX.bytesize > MAX_BATCH_BYTES
     end
 
+    # The next batch: a carried one first (it goes again byte for byte: same token, same
+    # ikeys), else a new one from the front of the buffer.
     def take_batch_locked
+      if @carry
+        batch = @carry
+        @carry = nil
+        return batch
+      end
       return nil if @buffer.empty?
 
+      seq = @batch_seq + 1
+      token = "#{@sender}:#{seq}"
       items = []
       entries = []
-      size = @prefix.bytesize + BATCH_SUFFIX.bytesize
-      while (entry = @buffer.first) && items.size < MAX_BATCH_POINTS
-        extra = entry[1].bytesize + (items.empty? ? 0 : 1)
+      size = @prefix.bytesize + TOKEN_BYTES + BATCH_SUFFIX.bytesize
+      while (entry = @buffer.first) && items.size < batch_points_cap
+        extra = item_size(entry[1]) + (items.empty? ? 0 : 1)
         break if !items.empty? && size + extra > MAX_BATCH_BYTES
 
-        items << entry[1]
+        items << (entry[1] + ',"ikey":"' + EzStat.batch_ikey(@ikey_prefix, seq, items.size) + '"}')
         entries << entry
         size += extra
         @buffer.shift
-        @buffer_bytes -= entry[1].bytesize
+        @buffer_bytes -= item_size(entry[1])
       end
-      Batch.new(@prefix + items.join(',') + BATCH_SUFFIX, items.size, entries)
+      @batch_seq = seq
+      @next_wait = nil # the next timed flush draws its own wait
+      body = @prefix + ',"batch":"' + token + '","data":[' + items.join(',') + BATCH_SUFFIX
+      Batch.new(body, items.size, entries, token, 0, nil, false)
     end
 
-    # Puts a batch back at the front of the buffer: nothing from it was sent.
+    # The wait of the next timed flush: the interval actually in use, spread by the jitter, drawn
+    # once per flush and the same until a batch is taken. Caller holds @lock.
+    def flush_wait_locked
+      interval = @flush_interval.nil? ? FLUSH_INTERVAL : @flush_interval
+      @next_wait ||= EzStat.flush_wait(interval, @flush_jitter.nil? ? FLUSH_JITTER : @flush_jitter,
+                                       @flush_random.call)
+    end
+
+    # Keeps a batch whole, to be sent first: same bytes, same token, same ikeys, and its
+    # tries so far.
     def restore_batch(batch)
-      @lock.synchronize do
-        batch.entries.reverse_each do |entry|
-          @buffer.unshift(entry)
-          @buffer_bytes += entry[1].bytesize
-        end
-      end
+      @lock.synchronize { @carry = batch }
       nil
     end
 
@@ -725,25 +904,26 @@ module EzStat
       log("ezstat: background sender stopped (#{e.class})")
     end
 
-    # Waits until a batch is due: a full batch is waiting, or the oldest point is one
-    # second old. Returns false when the client is closing (close sends the rest itself).
+    # Waits until a batch is due: a full batch is waiting (never delayed or jittered), or the
+    # oldest point has waited the flush interval in use spread by the flush jitter. Returns
+    # false when the client is closing (close sends the rest itself).
     def wait_for_due_batch
       @lock.synchronize do
         loop do
           return false if @closing || @stop
 
-          if @buffer.empty?
+          if @buffer.empty? && @carry.nil?
             # Nothing queued: wait for the next point, and when none comes for
             # @sender_idle_exit seconds let this thread end. The next point starts a new one.
             @cond.wait(@lock, @sender_idle_exit)
-            if @buffer.empty? && !@closing && !@stop
+            if @buffer.empty? && @carry.nil? && !@closing && !@stop
               @thread = nil # a new point must start a new sender
               return false
             end
           else
             return true if ready_locked?
 
-            wait = @buffer.first[0] + FLUSH_INTERVAL - monotonic
+            wait = @buffer.first[0] + flush_wait_locked - monotonic
             return true if wait <= 0
 
             @cond.wait(@lock, wait)
@@ -767,15 +947,19 @@ module EzStat
           return restore_batch(batch) if keep_unsent
 
           left = @lock.synchronize do
-            n = @buffer.size
+            n = pending_locked
             @buffer.clear
             @buffer_bytes = 0
+            @carry = nil
             n
           end
           fail_points(batch.n + left, "ezstat: #{batch.n + left} points not sent: the client closed before they could be sent")
           return
         end
-        return restore_batch(batch) if deliver(batch, deadline, keep_unsent) == :not_started
+        result = deliver(batch, deadline, keep_unsent)
+        return restore_batch(batch) if result == :not_started
+
+        limit += batch.n if limit && result == :requeued # those points are waiting again
       end
     end
 
@@ -783,13 +967,18 @@ module EzStat
       deadline || (@closing ? @deadline : nil)
     end
 
-    # One batch, tried at most MAX_TRIES times. Retried only when nothing from it was stored:
-    # a 503 or 429 that carries Retry-After, or a connection that could not be opened.
-    # Returns :sent, :failed, or :not_started when a flush budget ran out before anything
-    # was sent (the caller then puts the batch back at the front).
+    # One batch, tried at most max_tries times: 502, 504, timeouts and network errors, and 429 or
+    # 503 are retried with exponential backoff and jitter (a Retry-After is honoured). After the last
+    # try a 429 or 503 without Retry-After puts the points back at the front of the buffer
+    # (:requeued, not counted failed). Any answer saying "do not retry" is final. A 429 with Retry-After for a batch of more than 100 points lowers the batch cap to
+    # 100 and puts the points back at the front of the buffer (:requeued). Every try
+    # sends the same bytes (same token, same ikeys), so a batch that was partly stored before
+    # an error is not stored twice. Returns :sent, :failed, or :not_started when a flush budget
+    # ran out before the next try (the caller then keeps the batch whole, its tries included).
     def deliver(batch, deadline, keep_unsent = false)
-      tries = 0
+      tries = batch.tries || 0
       loop do
+        batch.tries = tries
         if @not_before > monotonic && !wait_until(@not_before, deadline)
           return :not_started if keep_unsent && !@closing
 
@@ -806,23 +995,40 @@ module EzStat
         end
 
         tries += 1
+        batch.tries = tries
         # The close deadline bounds every request, whatever the client's timeout: a request
         # the sender starts while Close is under way cannot outlive Close's budget.
-        outcome, detail, retry_after = post(batch.body, effective_deadline(deadline))
+        outcome, detail, retry_after, code, bare = post(batch, effective_deadline(deadline))
         case outcome
         when :accepted
           add_sent(batch.n)
           return :sent
-        when :retry_after
-          @not_before = monotonic + [retry_after, MAX_RETRY_AFTER].min + @rng.rand
-          if tries >= MAX_TRIES
-            give_up(batch, "#{detail} (#{tries} tries)")
-            return :failed
+        when :encoding
+          # The server takes no zstd: this batch and every later one go plain, the same JSON
+          # bytes, so the token and ikeys are unchanged. Not counted as a try.
+          @compress_on = false
+          tries -= 1
+        when :retry
+          if code == 429 && retry_after && batch.n > REDUCED_BATCH_POINTS
+            @not_before = monotonic + [retry_after, MAX_RETRY_AFTER].min + @rng.rand
+            requeue_batch(batch)
+            return :requeued
           end
-        when :connect_fail
-          @not_before = monotonic + CONNECT_RETRY_WAIT + @rng.rand
-          if tries >= MAX_TRIES
-            give_up(batch, "could not connect (#{tries} tries)")
+          pause = if retry_after
+                    [retry_after, MAX_RETRY_AFTER].min + @rng.rand
+                  else
+                    EzStat.backoff_seconds(tries, @rng.rand, @backoff_base || BACKOFF_BASE)
+                  end
+          @not_before = monotonic + pause
+          if tries >= (@max_tries || MAX_TRIES)
+            if bare
+              # A bare 429/503 that never cleared: nothing was stored and nothing failed. The
+              # points go back to the front of the buffer (the cap is not lowered), and the
+              # client waits (@not_before, the capped backoff step) before sending again.
+              requeue_batch(batch, false)
+              return :requeued
+            end
+            give_up(batch, "#{detail} (#{tries} tries)")
             return :failed
           end
         else
@@ -834,6 +1040,32 @@ module EzStat
       close_connection
       give_up(batch, "unexpected error (#{e.class}); not retried")
       :failed
+    end
+
+    # Nothing was stored on that 429: the points go back to the front of the buffer in their
+    # original order (with their recorded t), to leave again as batches of at most 100 points.
+    # The buffer bound still applies: if it is exceeded the oldest points are dropped and counted.
+    def requeue_batch(batch, lower_cap = true)
+      dropped = 0
+      @lock.synchronize do
+        @batch_points_cap = REDUCED_BATCH_POINTS if lower_cap && batch_points_cap > REDUCED_BATCH_POINTS
+        batch.entries.each { |entry| @buffer_bytes += item_size(entry[1]) }
+        @buffer.unshift(*batch.entries)
+        while @buffer.size > MAX_BUFFER_POINTS
+          oldest = @buffer.shift
+          @buffer_bytes -= item_size(oldest[1])
+          dropped += 1
+        end
+        @cond.broadcast
+      end
+      return if dropped.zero?
+
+      add_dropped(dropped)
+      begin
+        @on_drop&.call(dropped, @dropped)
+      rescue StandardError
+        nil
+      end
     end
 
     def give_up(batch, reason)
@@ -861,14 +1093,35 @@ module EzStat
       end
     end
 
-    # Returns [:accepted], [:retry_after, detail, seconds], [:connect_fail, detail] or [:failed, detail].
-    def post(body, request_deadline = nil)
+    # Returns [:accepted], [:retry, detail, seconds_or_nil], [:encoding, detail] or [:failed, detail].
+    def post(batch, request_deadline = nil)
+      batch = Batch.new(batch, 1, [], nil, 0, nil, true) if batch.is_a?(String)
+      body = batch.body
+      compressed = false
+      if @compress_on && batch.n >= COMPRESS_MIN_POINTS
+        unless batch.zdone
+          batch.zdone = true
+          z = EzStat.zstd_compressor
+          if z
+            begin
+              out = z.call(batch.body)
+              batch.zbody = out if out.bytesize <= MAX_COMPRESSED_BYTES
+            rescue StandardError
+              batch.zbody = nil
+            end
+          end
+        end
+        if batch.zbody
+          body = batch.zbody
+          compressed = true
+        end
+      end
       uri = URI(@base_url)
       begin
         open_connection(uri)
       rescue StandardError => e
         close_connection
-        return [:connect_fail, "could not connect (#{e.class})"]
+        return [:retry, "could not connect (#{e.class})", nil]
       end
       limit_request(request_deadline) if request_deadline
       request = Net::HTTP::Post.new(uri.request_uri)
@@ -876,18 +1129,20 @@ module EzStat
       request['Accept'] = 'application/json'
       request['User-Agent'] = USER_AGENT
       request['X-EzStat-Strict'] = '1'
+      request['X-Ez-Batch-Id'] = batch.token if batch.token
+      request['Content-Encoding'] = 'zstd' if compressed
       request.body = body
       begin
         response = @http.request(request)
       rescue StandardError => e
-        # The connection was already open, so the request was written: nothing here may be
-        # retried as a connect failure, whatever the exception class says.
+        # Sent, then no answer: tried again with the same token and ikeys, so the server
+        # drops whatever part of the batch it already stored.
         close_connection
-        return [:failed, error_detail(e)]
+        return [:retry, error_detail(e), nil]
       end
       @last_used = monotonic
       close_connection if wants_close?(response)
-      classify(response)
+      classify(response, compressed)
     end
 
     # One connection, kept open between batches. A new one is opened here, explicitly, so
@@ -937,6 +1192,9 @@ module EzStat
     def limit_request(deadline)
       left = deadline - monotonic
       left = 0.001 if left <= 0
+      # Never longer than the client's own request timeout.
+      own = request_timeout
+      left = own if own && own < left
       http = @http
       return if http.nil?
 
@@ -992,9 +1250,9 @@ module EzStat
     end
 
     def error_detail(error)
-      return 'timed out after sending; not retried' if error.is_a?(Timeout::Error)
+      return 'timed out after sending' if error.is_a?(Timeout::Error)
 
-      "failed after sending (#{error.class}); not retried"
+      "failed after sending (#{error.class})"
     end
 
     def wants_close?(response)
@@ -1004,18 +1262,35 @@ module EzStat
       response.http_version == '1.0' && !connection.include?('keep-alive')
     end
 
-    def classify(response)
+    def classify(response, compressed = false)
       code = response.code.to_i
       if code >= 200 && code < 300
         return [:failed, "HTTP #{code} with an error answer"] if error_body?(response.body)
 
         return [:accepted]
       end
-      if code == 503 || code == 429
-        seconds = parse_retry_after(response['retry-after'])
-        return [:retry_after, "HTTP #{code}", seconds] if seconds
+      # 415: no zstd here. 400 to a zstd body: a server with decoding off read the zstd bytes
+      # as JSON. The batch goes again uncompressed.
+      # An answer that says "do not retry" is final, whatever its status and any Retry-After.
+      return [:failed, "HTTP #{code} (the server said not to retry)"] if do_not_retry?(response)
+      return [:encoding, "HTTP #{code}"] if compressed && [400, 415].include?(code)
+
+      retry_after = parse_retry_after(response['retry-after'])
+      return [:retry, "HTTP #{code}", retry_after, code] if [502, 504].include?(code)
+      if [429, 503].include?(code)
+        # Without a usable Retry-After it is retried with the backoff, and the points go back
+        # into the buffer when the tries run out (the fifth element marks it).
+        return [:retry, "HTTP #{code}", retry_after, code, retry_after.nil?]
       end
+
       [:failed, "HTTP #{code}"]
+    end
+
+    # "do not retry" in the first 64 KiB of the body, any case.
+    def do_not_retry?(response)
+      answer_body(response).b.downcase.include?('do not retry')
+    rescue StandardError
+      false
     end
 
     def error_body?(body)
